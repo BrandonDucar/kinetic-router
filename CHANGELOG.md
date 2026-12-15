@@ -4,6 +4,16 @@ All notable changes to Kinetic Router are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Preserve original subsidy authority when queued work ages and on its
+  subsequent outcomes; allow zero-cost queued work to release at zero quota.
+- Round quota and subsidy debits conservatively when floating-point
+  precision would otherwise undercharge, and receipt the actual debit.
+- Bound pending cache fills by `max_tracked_requests`; evicted pending
+  fills are not cached even if they later succeed.
+- Add the Python 3.10–3.13 unittest CI matrix and document review gaps.
+
 ## [1.0.0] - 2026-12-15
 
 First production-ready release. The routing core was adversarially
