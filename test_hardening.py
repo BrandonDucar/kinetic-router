@@ -243,6 +243,14 @@ class TestCachePoisoning(unittest.TestCase):
 
 
 class TestBoundsAndDoS(unittest.TestCase):
+    def test_pending_fillers_for_one_key_are_bounded(self):
+        r = KineticRouter([Provider("p")],
+                          config=RouterConfig(max_tracked_requests=2,
+                                              cache_max_entries=1))
+        for i in range(5):
+            r.route(Request(str(i), cache_key="same", cacheability=1))
+        self.assertLessEqual(len(r._pending_cache), 2)
+
     def test_delay_queue_bounded_and_drop_is_loud(self):
         r = KineticRouter([Provider("dry", quota_remaining=0)],
                           config=RouterConfig(max_delayed=3))

@@ -320,5 +320,47 @@ class TestMiscRound2(unittest.TestCase):
             r.route(Request("a", estimated_cost=1))
 
 
+class TestReviewEvidence(unittest.TestCase):
+    """Observations of limitations requiring changes to the trust model."""
+
+    def test_retry_budget_is_per_attempt(self):
+        r = KineticRouter([Provider("a"), Provider("b")],
+                          config=RouterConfig(failure_absorb_rate=0))
+        req = Request("job", estimated_cost=6, max_cost=6)
+        first = r.route(req)
+        second = r.record_failure(req, first.provider, status=500)
+        self.assertEqual(second.action, Action.FALLBACK)
+        self.assertEqual(first.estimated_cost + second.estimated_cost, 12)
+
+    def test_evicted_id_can_be_queued_twice(self):
+        r = KineticRouter([Provider("p", quota_remaining=0)],
+                          config=RouterConfig(max_tracked_requests=1))
+        r.route(Request("x", estimated_cost=2))
+        r.route(Request("y", estimated_cost=2))
+        r.route(Request("x", estimated_cost=3))
+        self.assertEqual([q.id for q in r.delayed], ["x", "y", "x"])
+
+    def test_late_outcome_can_finish_new_attempt(self):
+        r = KineticRouter([Provider("p")])
+        req = Request("x", estimated_cost=1)
+        r.route(req)
+        r.record_failure(req, "p", status=500)
+        r.tick()
+        self.assertIn("success", r.record_success(req, "p", 0).reasons)
+
+    def test_operator_actions_emit_no_receipt(self):
+        r = KineticRouter([Provider("p", quota_remaining=0)])
+        r.replenish("p", 1)
+        r.tick()
+        self.assertEqual(r.receipts, ())
+
+    def test_429_banks_unverified_energy(self):
+        r = KineticRouter([Provider("p")])
+        req = Request("x", estimated_cost=1)
+        r.route(req)
+        r.record_failure(req, "p", status=429)
+        self.assertEqual(r.energy, 1.5)
+
+
 if __name__ == "__main__":
     unittest.main()

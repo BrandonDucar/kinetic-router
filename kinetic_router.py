@@ -502,9 +502,8 @@ class KineticRouter:
         self._providers = copied
         self._energy = min(float(initial_energy), float(cfg.max_energy))
         self._cache: OrderedDict[tuple[str, str], _CacheEntry] = OrderedDict()
-        # (task_type, key) -> {request_id: (provider, cost, tick, dc, zdr)}
-        self._pending_cache: OrderedDict[tuple[str, str], OrderedDict] = \
-            OrderedDict()
+        # (task_type, key, request_id) -> (provider, cost, tick, dc, zdr)
+        self._pending_cache: OrderedDict[tuple[str, str, str], tuple] = OrderedDict()
         self._delayed: list[_Delayed] = []
         self._receipts: deque[Receipt] = deque()
         self._seq = 0
@@ -924,14 +923,10 @@ class KineticRouter:
                 # Pending until record_success confirms the answer;
                 # a failed dispatch can never poison the cache.
                 # Multiple in-flight fillers coexist per key.
-                bucket = self._pending_cache.setdefault(
-                    (req.task_type, req.cache_key), OrderedDict())
-                bucket[req.id] = (provider.name, req.estimated_cost,
-                                  self._clock, provider.data_collection,
-                                  provider.zdr)
-                self._pending_cache.move_to_end((req.task_type, req.cache_key))
-                while len(self._pending_cache) > self._config.cache_max_entries:
-                    self._pending_cache.popitem(last=False)
+                self._track(
+                    self._pending_cache, (req.task_type, req.cache_key, req.id),
+                    (provider.name, req.estimated_cost, self._clock,
+                     provider.data_collection, provider.zdr))
                 reasons = [*reasons, "cache_pending"]
             elif self._store_cache(req, req.estimated_cost, provider):
                 reasons = [*reasons, "cache_stored"]
@@ -1028,9 +1023,8 @@ class KineticRouter:
                 provider.quota_remaining = 0.0  # believe the provider: it's spent
             # A failed answer must never reach or remain in the cache.
             if req.cache_key:
-                bucket = self._pending_cache.get((req.task_type, req.cache_key))
-                if bucket is not None:
-                    bucket.pop(req.id, None)
+                self._pending_cache.pop(
+                    (req.task_type, req.cache_key, req.id), None)
                 centry = self._cache.get((req.task_type, req.cache_key))
                 if centry is not None and centry.filled_by == req.id:
                     del self._cache[(req.task_type, req.cache_key)]
@@ -1093,8 +1087,8 @@ class KineticRouter:
             reasons = ["success"]
             if (req.cache_key and req.cacheability > 0
                     and req.cacheability >= self._config.cache_threshold):
-                bucket = self._pending_cache.get((req.task_type, req.cache_key))
-                pending = bucket.pop(req.id, None) if bucket else None
+                pending = self._pending_cache.pop(
+                    (req.task_type, req.cache_key, req.id), None)
                 if pending and pending[0] == provider_name:
                     ttl = self._config.cache_ttl_ticks
                     stale = ttl is not None and self._clock - pending[2] > ttl
