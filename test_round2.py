@@ -361,6 +361,36 @@ class TestReviewEvidence(unittest.TestCase):
         r.record_failure(req, "p", status=429)
         self.assertEqual(r.energy, 1.5)
 
+    def test_same_cache_key_reused_without_caller_identity(self):
+        r = KineticRouter([Provider("p")])
+        first = Request("caller-a", cache_key="shared", cacheability=1)
+        r.route(first)
+        r.record_success(first, "p", 1)
+        second = Request("caller-b", cache_key="shared", cacheability=1)
+        self.assertEqual(r.route(second).action, Action.CACHE)
+
+    def test_rehashed_receipt_can_rewrite_reasons(self):
+        r = KineticRouter([Provider("p")])
+        r.route(Request("x"))
+        forged = dataclasses.replace(r.receipts[0], reasons=("forged",))
+        forged = dataclasses.replace(forged, receipt_hash=forged.compute_hash())
+        r._receipts[0] = forged
+        r._last_hash = forged.receipt_hash
+        self.assertTrue(r.verify_receipts())
+
+    def test_retry_resets_queue_age(self):
+        r = KineticRouter([Provider("p")],
+                          config=RouterConfig(max_delay_ticks=1))
+        req = Request("x")
+        r.route(req)
+        r.record_failure(req, "p", 500)
+        self.assertEqual(len(r.tick()), 1)
+        r.record_failure(req, "p", 500)
+        self.assertEqual(len(r.tick()), 1)
+        self.assertNotIn("delayed_expired",
+                         [reason for receipt in r.receipts
+                          for reason in receipt.reasons])
+
 
 if __name__ == "__main__":
     unittest.main()
