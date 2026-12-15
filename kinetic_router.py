@@ -108,6 +108,13 @@ def _check_bool(name: str, value: object) -> bool:
     return value
 
 
+def _debit(balance: float, amount: float) -> float:
+    remaining = balance - amount
+    if amount and math.fsum((remaining, amount, -balance)) > 0:
+        remaining = math.nextafter(remaining, 0.0)
+    return remaining
+
+
 def _normalized_request(req: "Request") -> "Request":
     """Read each field exactly once into a plain Request with coerced
     values, so subclass properties / exotic float subclasses cannot
@@ -894,8 +901,11 @@ class KineticRouter:
         authority: Request | None = None,
     ) -> Receipt:
         cost = req.estimated_cost * provider.effective_multiplier
-        self._energy -= subsidy
-        provider.quota_remaining -= req.estimated_cost
+        energy_before_debit = self._energy
+        self._energy = _debit(self._energy, subsidy)
+        subsidy = energy_before_debit - self._energy
+        provider.quota_remaining = _debit(provider.quota_remaining,
+                                          req.estimated_cost)
         if req.affinity_key:
             self._track(self._affinity, req.affinity_key, provider.name)
         attempt = self._attempts.get(req.id)

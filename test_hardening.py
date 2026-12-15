@@ -168,6 +168,26 @@ class TestEnergyInvariants(unittest.TestCase):
 
 
 class TestQuotaInvariants(unittest.TestCase):
+    def test_tiny_debits_do_not_disappear_or_round_down(self):
+        r = KineticRouter([Provider("p", quota_capacity=1e15,
+                                    quota_remaining=1e15)])
+        before = r.providers["p"].quota_remaining
+        r.route(Request("tiny", urgency=1, estimated_cost=0.01))
+        after = r.providers["p"].quota_remaining
+        self.assertGreaterEqual(before - after, 0.01)
+        r.route(Request("fraction", urgency=1, estimated_cost=0.3))
+        self.assertGreaterEqual(after - r.providers["p"].quota_remaining, 0.3)
+
+    def test_tiny_subsidy_debits_energy_and_is_receipted(self):
+        r = KineticRouter([Provider("p")],
+                          config=RouterConfig(max_energy=1e15),
+                          initial_energy=1e15)
+        receipt = r.route(Request("tiny", urgency=1, estimated_cost=0.01,
+                                  max_cost=0))
+        self.assertGreaterEqual(1e15 - r.energy, 0.01)
+        self.assertEqual(receipt.energy_applied, 1e15 - r.energy)
+        self.assertTrue(r.verify_receipts())
+
     def test_insufficient_quota_does_not_oversubscribe(self):
         r = KineticRouter([Provider("p", quota_capacity=100, quota_remaining=3)])
         receipt = r.route(Request("a", estimated_cost=10))
