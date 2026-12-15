@@ -14,7 +14,7 @@ energy to store and redeploy, not losses to eat.
 - **No capacity** queues work (bounded, anti-starvation aging) and
   releases it most-urgent-first when quota returns.
 - **Urgent over-budget work** can spend stored energy to close the gap;
-  `max_cost` is otherwise a hard cap that is never silently busted.
+  `max_cost` otherwise limits each estimated dispatch, not total retry spend.
 - **Every decision emits an immutable, hash-chained receipt** —
   sequence, action, provider, reason codes, scores, energy
   applied/absorbed, energy before/after, quota snapshot — that a
@@ -109,13 +109,15 @@ scoring and budgets.
 
 - **Strict validation** — NaN/inf, booleans-as-numbers, strings,
   negatives, and overflow-scale values raise `ValidationError`.
-- **Hard fences** — budgets and quotas are never silently exceeded;
-  over-budget routing is an explicit opt-in, flagged on the receipt.
-- **No energy minting** — absorption is capped per request, outcomes
+- **Per-dispatch fences** — list-price estimates and quota are checked
+  before dispatch; subsidies and over-budget opt-ins are receipted.
+  Actual costs and cumulative retry spending are not enforced.
+- **Bounded modeled energy** — absorption is capped per request, outcomes
   must follow a real dispatch and are bound to the dispatched
   request (mutated outcome fields are ignored), each attempt takes
   one terminal outcome, duplicate request ids are rejected, and
-  cache savings are capped by what the filler actually paid.
+  cache savings are capped by the caller-reported filler cost. These
+  credits are not independently verified savings; see [SECURITY.md](SECURITY.md).
 - **Bounded state** — delay queue, cache (LRU + optional TTL),
   provider count, tracking ledgers, and optional receipt retention
   all have config bounds; overflow is loud, never silent growth.
@@ -143,7 +145,7 @@ See [SECURITY.md](SECURITY.md) for the full model and its limits.
 
 `Request`: `id` (idempotency key), `task_type`, `urgency` (0–1),
 `estimated_cost`, `cache_key`, `cacheability` (0–1), `failure_risk`
-(0–1), `max_cost` (hard cap), plus provider-selection preferences:
+(0–1), `max_cost` (per-dispatch estimate cap), plus provider-selection preferences:
 `preferred_max_latency`, `preferred_min_throughput` (soft),
 `max_price_per_unit` (hard), `data_policy` (`allow`/`deny`/`zdr`),
 `requires_tools`, `affinity_key`.
@@ -208,8 +210,9 @@ Lightweight, local, deterministic versions of the same ideas:
   `exploration` on the receipt. Off by default.
 - **Cache affinity** — `Request.affinity_key` (e.g. conversation id)
   sticks follow-ups to the warm provider via `affinity_bonus`.
-- **Max price** — `Request.max_price_per_unit` is a hard eligibility
-  ceiling on effective price, alongside the hard `max_cost` job budget.
+- **Max price** — `Request.max_price_per_unit` is an eligibility
+  ceiling on list price. `max_cost` limits each estimated dispatch,
+  not cumulative spending across retries.
 - **Data-policy eligibility** — `Request.data_policy` of `deny`
   excludes `data_collection` providers; `zdr` requires
   zero-data-retention endpoints. Hard filter, queues rather than leaks.
