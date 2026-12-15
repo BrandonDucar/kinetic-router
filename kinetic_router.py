@@ -608,6 +608,7 @@ class KineticRouter:
 
     def _feasible(self, req: Request,
                   ranked: list[tuple[float, Provider]],
+                  authority: Request | None = None,
                   ) -> list[tuple[float, Provider, float]]:
         """Budget-feasible candidates with their subsidy. Hard caps are
         checked against list price (worst case on a prompt-cache miss);
@@ -617,7 +618,7 @@ class KineticRouter:
             list_cost = req.estimated_cost * p.cost_multiplier
             if req.max_cost is None or list_cost <= req.max_cost:
                 out.append((score, p, 0.0))
-            elif (req.urgency >= self._config.subsidy_urgency_floor
+            elif ((authority or req).urgency >= self._config.subsidy_urgency_floor
                     and self._energy >= list_cost - req.max_cost):
                 out.append((score, p, list_cost - req.max_cost))
             elif self._config.allow_over_budget_route:
@@ -834,7 +835,7 @@ class KineticRouter:
                 req, [*prefix, "no_provider_available"], scores, 0.0,
                 energy_before, entry=entry)
 
-        feasible = self._feasible(req, ranked)
+        feasible = self._feasible(req, ranked, entry.request if entry else None)
         if not feasible:
             return self._delay_receipt(
                 req, [*prefix, "over_budget",
@@ -877,7 +878,8 @@ class KineticRouter:
             reasons.append("stored_energy_subsidy")
         if req.urgency >= self._config.subsidy_urgency_floor:
             reasons.append("urgent_latency_weighted")
-        return self._dispatch(req, best, reasons, scores, subsidy, energy_before)
+        return self._dispatch(req, best, reasons, scores, subsidy, energy_before,
+                              authority=entry.request if entry else None)
 
     def _dispatch(
         self,
@@ -889,6 +891,7 @@ class KineticRouter:
         energy_before: float,
         action: Action = Action.ROUTE,
         energy_absorbed: float = 0.0,
+        authority: Request | None = None,
     ) -> Receipt:
         cost = req.estimated_cost * provider.effective_multiplier
         self._energy -= subsidy
@@ -897,10 +900,10 @@ class KineticRouter:
             self._track(self._affinity, req.affinity_key, provider.name)
         attempt = self._attempts.get(req.id)
         if attempt is None:
-            attempt = {"request": replace(req), "providers": {},
+            attempt = {"request": replace(authority or req), "providers": {},
                        "succeeded": False}
         else:
-            attempt["request"] = replace(req)
+            attempt["request"] = replace(authority or req)
             attempt["succeeded"] = False  # fresh dispatch, fresh attempt
         attempt["providers"][provider.name] = "dispatched"
         self._track(self._attempts, req.id, attempt)
@@ -1111,7 +1114,7 @@ class KineticRouter:
                   + waited * self._config.delay_aging_per_tick)
         return replace(entry.request, urgency=eff)
 
-    def _can_release(self, req: Request) -> bool:
+    def _can_release(self, req: Request, authority: Request) -> bool:
         if (req.cache_key and req.cacheability > 0
                 and req.cacheability >= self._config.cache_threshold):
             centry = self._cache.get((req.task_type, req.cache_key))
@@ -1124,7 +1127,7 @@ class KineticRouter:
         ranked = self._ranked(req)
         if not ranked:
             return False
-        feasible = self._feasible(req, ranked)
+        feasible = self._feasible(req, ranked, authority)
         if not feasible:
             return False
         if (req.urgency <= self._config.delay_urgency_ceiling
@@ -1156,8 +1159,11 @@ class KineticRouter:
             return released
         # Fast path: nothing could move, don't re-rank the whole queue
         # on every heartbeat.
+        zero_cost_waiting = any(d.request.estimated_cost == 0
+                                for d in self._delayed)
         if not self._cache and not any(
-                p.cooldown_ticks <= 0 and p.quota_remaining > 0
+                p.cooldown_ticks <= 0
+                and (p.quota_remaining > 0 or zero_cost_waiting)
                 for p in self._providers.values()):
             return released
         for _pass in range(len(self._delayed) + 1):
@@ -1170,7 +1176,7 @@ class KineticRouter:
             try:
                 for idx, entry in enumerate(queue):
                     req = self._effective_request(entry)
-                    if not self._can_release(req):
+                    if not self._can_release(req, entry.request):
                         self._delayed.append(entry)
                         continue
                     receipt = self._route(req, from_delay=True, entry=entry)

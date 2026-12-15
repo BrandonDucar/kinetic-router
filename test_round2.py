@@ -160,6 +160,39 @@ class TestCachePolicyAndCost(unittest.TestCase):
 
 
 class TestAgingAndDeadWork(unittest.TestCase):
+    def test_aging_does_not_authorize_subsidy(self):
+        r = KineticRouter([Provider("p", cost_multiplier=2,
+                                    quota_capacity=10, quota_remaining=0)],
+                          config=RouterConfig(delay_aging_per_tick=1),
+                          initial_energy=10)
+        req = Request("a", urgency=0.1, estimated_cost=1, max_cost=1)
+        r.route(req)
+        r.tick()
+        self.assertEqual(r.replenish("p", 10), [])
+        self.assertEqual(r.energy, 10)
+        self.assertEqual([x.id for x in r.delayed], ["a"])
+
+    def test_zero_cost_queue_releases_without_positive_quota(self):
+        r = KineticRouter([Provider("p", quota_capacity=0,
+                                    quota_remaining=0, cooldown_ticks=1)])
+        r.route(Request("a", urgency=1, estimated_cost=0))
+        released = r.tick()
+        self.assertEqual([x.request_id for x in released], ["a"])
+        self.assertEqual(released[0].action, Action.ROUTE)
+
+    def test_aged_dispatch_preserves_original_subsidy_authority_on_failure(self):
+        r = KineticRouter([
+            Provider("cheap", cost_multiplier=1, cooldown_ticks=1),
+            Provider("expensive", cost_multiplier=2, cooldown_ticks=1),
+        ], config=RouterConfig(delay_aging_per_tick=1, failure_absorb_rate=0),
+            initial_energy=10)
+        req = Request("a", urgency=0.1, estimated_cost=1, max_cost=1)
+        r.route(req)
+        self.assertEqual(r.tick()[0].provider, "cheap")
+        outcome = r.record_failure(req, "cheap", status=500)
+        self.assertEqual(outcome.action, Action.ABSORB)
+        self.assertEqual(r.energy, 10)
+
     def test_aging_releases_hot_quota_delay(self):
         r = KineticRouter(
             [Provider("p", quota_capacity=100, quota_remaining=10)],
