@@ -160,6 +160,39 @@ class TestCachePolicyAndCost(unittest.TestCase):
 
 
 class TestAgingAndDeadWork(unittest.TestCase):
+    def test_aging_does_not_authorize_subsidy(self):
+        r = KineticRouter([Provider("p", cost_multiplier=2,
+                                    quota_capacity=10, quota_remaining=0)],
+                          config=RouterConfig(delay_aging_per_tick=1),
+                          initial_energy=10)
+        req = Request("a", urgency=0.1, estimated_cost=1, max_cost=1)
+        r.route(req)
+        r.tick()
+        self.assertEqual(r.replenish("p", 10), [])
+        self.assertEqual(r.energy, 10)
+        self.assertEqual([x.id for x in r.delayed], ["a"])
+
+    def test_zero_cost_queue_releases_without_positive_quota(self):
+        r = KineticRouter([Provider("p", quota_capacity=0,
+                                    quota_remaining=0, cooldown_ticks=1)])
+        r.route(Request("a", urgency=1, estimated_cost=0))
+        released = r.tick()
+        self.assertEqual([x.request_id for x in released], ["a"])
+        self.assertEqual(released[0].action, Action.ROUTE)
+
+    def test_aged_dispatch_preserves_original_subsidy_authority_on_failure(self):
+        r = KineticRouter([
+            Provider("cheap", cost_multiplier=1, cooldown_ticks=1),
+            Provider("expensive", cost_multiplier=2, cooldown_ticks=1),
+        ], config=RouterConfig(delay_aging_per_tick=1, failure_absorb_rate=0),
+            initial_energy=10)
+        req = Request("a", urgency=0.1, estimated_cost=1, max_cost=1)
+        r.route(req)
+        self.assertEqual(r.tick()[0].provider, "cheap")
+        outcome = r.record_failure(req, "cheap", status=500)
+        self.assertEqual(outcome.action, Action.ABSORB)
+        self.assertEqual(r.energy, 10)
+
     def test_aging_releases_hot_quota_delay(self):
         r = KineticRouter(
             [Provider("p", quota_capacity=100, quota_remaining=10)],
@@ -285,6 +318,78 @@ class TestMiscRound2(unittest.TestCase):
         r.route(Request("a", estimated_cost=1))
         with self.assertRaises(DuplicateRequestError):
             r.route(Request("a", estimated_cost=1))
+
+
+class TestReviewEvidence(unittest.TestCase):
+    """Observations of limitations requiring changes to the trust model."""
+
+    def test_retry_budget_is_per_attempt(self):
+        r = KineticRouter([Provider("a"), Provider("b")],
+                          config=RouterConfig(failure_absorb_rate=0))
+        req = Request("job", estimated_cost=6, max_cost=6)
+        first = r.route(req)
+        second = r.record_failure(req, first.provider, status=500)
+        self.assertEqual(second.action, Action.FALLBACK)
+        self.assertEqual(first.estimated_cost + second.estimated_cost, 12)
+
+    def test_evicted_id_can_be_queued_twice(self):
+        r = KineticRouter([Provider("p", quota_remaining=0)],
+                          config=RouterConfig(max_tracked_requests=1))
+        r.route(Request("x", estimated_cost=2))
+        r.route(Request("y", estimated_cost=2))
+        r.route(Request("x", estimated_cost=3))
+        self.assertEqual([q.id for q in r.delayed], ["x", "y", "x"])
+
+    def test_late_outcome_can_finish_new_attempt(self):
+        r = KineticRouter([Provider("p")])
+        req = Request("x", estimated_cost=1)
+        r.route(req)
+        r.record_failure(req, "p", status=500)
+        r.tick()
+        self.assertIn("success", r.record_success(req, "p", 0).reasons)
+
+    def test_operator_actions_emit_no_receipt(self):
+        r = KineticRouter([Provider("p", quota_remaining=0)])
+        r.replenish("p", 1)
+        r.tick()
+        self.assertEqual(r.receipts, ())
+
+    def test_429_banks_unverified_energy(self):
+        r = KineticRouter([Provider("p")])
+        req = Request("x", estimated_cost=1)
+        r.route(req)
+        r.record_failure(req, "p", status=429)
+        self.assertEqual(r.energy, 1.5)
+
+    def test_same_cache_key_reused_without_caller_identity(self):
+        r = KineticRouter([Provider("p")])
+        first = Request("caller-a", cache_key="shared", cacheability=1)
+        r.route(first)
+        r.record_success(first, "p", 1)
+        second = Request("caller-b", cache_key="shared", cacheability=1)
+        self.assertEqual(r.route(second).action, Action.CACHE)
+
+    def test_rehashed_receipt_can_rewrite_reasons(self):
+        r = KineticRouter([Provider("p")])
+        r.route(Request("x"))
+        forged = dataclasses.replace(r.receipts[0], reasons=("forged",))
+        forged = dataclasses.replace(forged, receipt_hash=forged.compute_hash())
+        r._receipts[0] = forged
+        r._last_hash = forged.receipt_hash
+        self.assertTrue(r.verify_receipts())
+
+    def test_retry_resets_queue_age(self):
+        r = KineticRouter([Provider("p")],
+                          config=RouterConfig(max_delay_ticks=1))
+        req = Request("x")
+        r.route(req)
+        r.record_failure(req, "p", 500)
+        self.assertEqual(len(r.tick()), 1)
+        r.record_failure(req, "p", 500)
+        self.assertEqual(len(r.tick()), 1)
+        self.assertNotIn("delayed_expired",
+                         [reason for receipt in r.receipts
+                          for reason in receipt.reasons])
 
 
 if __name__ == "__main__":
