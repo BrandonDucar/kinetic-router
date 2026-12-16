@@ -472,3 +472,80 @@ class TestFuzzInvariants(unittest.TestCase):
                                     for p in r.providers.values()))
                 self.assertLessEqual(len(r.delayed), 50)
             self.assertTrue(r.verify_receipts())
+
+
+class TestCooldownShortCircuit(unittest.TestCase):
+    """Heartbeat must not scan/re-rank the queue while every provider
+    is cooling down and the cache is empty (nothing can release:
+    _ranked requires cooldown_ticks <= 0, cache hits need a cache).
+    Expiry of over-age queued work must still fire in that state.
+    (Failure status 500 is used to cool providers down: a 429 also
+    drains provider quota to zero by design, which would confound
+    the release assertions.)"""
+
+    def _cooling_router(self, **config_kw):
+        config_kw.setdefault("cooldown_ticks_on_failure", 3)
+        r = KineticRouter(
+            [Provider("only", quota_capacity=100, quota_remaining=100)],
+            config=RouterConfig(**config_kw))
+        req = Request("a", estimated_cost=5)
+        r.route(req)
+        r.record_failure(req, "only", status=500)  # cooldown 3, queued
+        self.assertEqual(len(r.delayed), 1)
+        return r
+
+    def test_no_release_scan_while_all_providers_cool_down(self):
+        from unittest import mock
+        r = self._cooling_router()
+        with mock.patch.object(KineticRouter, "_can_release",
+                               side_effect=AssertionError("queue scanned")):
+            released = r.tick(1)  # cooldown 3 -> 2: still cooling
+        self.assertEqual(released, [])
+        self.assertEqual(len(r.delayed), 1)
+
+    def test_release_resumes_when_cooldown_lifts(self):
+        r = self._cooling_router()
+        self.assertEqual(r.tick(1), [])
+        self.assertEqual(r.tick(1), [])
+        released = r.tick(1)  # cooldown reaches 0
+        self.assertEqual([x.request_id for x in released], ["a"])
+        self.assertTrue(r.verify_receipts())
+
+    def test_expiry_still_fires_during_full_cooldown(self):
+        r = self._cooling_router(max_delay_ticks=0)
+        r.tick(1)  # still cooling, but the queued entry is over-age
+        self.assertEqual(len(r.delayed), 0)
+        self.assertIn("delayed_expired", r.receipts[-1].reasons)
+        self.assertTrue(r.verify_receipts())
+
+    def test_cache_hit_still_releases_during_full_cooldown(self):
+        # Cache non-empty disables the short-circuit: a queued request
+        # with a matching cache entry must release even while every
+        # provider is cooling down. (stuck is price-capped so the
+        # expensive provider can never route it — only the cache can
+        # release it; exp starts dry so stuck's failure queues instead
+        # of falling back.)
+        r = KineticRouter(
+            [Provider("cheap", cost_multiplier=1.0, quota_capacity=100,
+                      quota_remaining=100),
+             Provider("exp", cost_multiplier=5.0, quota_capacity=100,
+                      quota_remaining=0)],
+            config=RouterConfig(cooldown_ticks_on_failure=3,
+                                cache_threshold=0.5))
+        stuck = Request("stuck", estimated_cost=5, cache_key="k",
+                        cacheability=1.0, max_price_per_unit=2.0)
+        r.route(stuck)  # dispatches on cheap (cache still empty)
+        r.record_failure(stuck, "cheap", status=500)  # queued, cheap cools
+        r.replenish("exp", quota=100)  # exp funded; stuck still unroutable
+        warm = Request("warm", estimated_cost=5, cache_key="k",
+                       cacheability=1.0)
+        r.route(warm)  # cheap cooling -> dispatches on exp
+        r.record_success(warm, "exp", actual_cost=5)  # fills cache "k"
+        third = Request("third", estimated_cost=5)
+        r.route(third)  # dispatches on exp
+        r.record_failure(third, "exp", status=500)  # queued, exp cools
+        self.assertEqual(len(r.delayed), 2)
+        released = r.tick(1)  # both providers still cooling down
+        self.assertEqual([x.request_id for x in released], ["stuck"])
+        self.assertEqual([d.id for d in r.delayed], ["third"])
+        self.assertTrue(r.verify_receipts())

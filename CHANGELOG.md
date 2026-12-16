@@ -13,6 +13,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Bound pending cache fills by `max_tracked_requests`; evicted pending
   fills are not cached even if they later succeed.
 - Add the Python 3.10–3.13 unittest CI matrix and document review gaps.
+- Short-circuit the delayed-release scan while every provider is cooling
+  down and the cache is empty, so heartbeats no longer hold the router
+  lock for O(queue) no-op re-ranking; over-age expiry still runs first.
 
 ## [1.0.0] - 2026-12-15
 

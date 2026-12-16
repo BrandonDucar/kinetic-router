@@ -1161,6 +1161,17 @@ class KineticRouter:
             self._delayed = keep
         if not self._delayed:
             return released
+        # All-providers-cooldown short-circuit: while every provider
+        # is cooling down and the cache is empty, no queued entry can
+        # release — _ranked() requires cooldown_ticks <= 0 and the
+        # only other release path is a cache hit. Skip the queue scan
+        # and the re-ranking passes below so a heartbeat (tick) does
+        # not hold the router lock for O(queue) no-op work. Over-age
+        # expiry above still runs first, so loud drops are never
+        # deferred by this shortcut.
+        if not self._cache and self._providers and all(
+                p.cooldown_ticks > 0 for p in self._providers.values()):
+            return released
         # Fast path: nothing could move, don't re-rank the whole queue
         # on every heartbeat.
         zero_cost_waiting = any(d.request.estimated_cost == 0
